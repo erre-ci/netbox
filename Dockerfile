@@ -97,6 +97,10 @@ RUN useradd --home-dir /opt/netbox/ --no-create-home --no-user-group --system --
     && chgrp -R 0 /opt/netbox \
     && chmod -R g=u /opt/netbox
 
+# The image tag, written in every access log line: the logs say which release runs.
+ARG RELEASE=local
+RUN sed -i "s/@RELEASE@/${RELEASE}/" /opt/netbox/docker/granian-log.json
+
 ENV LANG=C.utf8 PATH=/opt/netbox/venv/bin:$PATH VIRTUAL_ENV=/opt/netbox/venv UV_NO_CACHE=1
 USER 1001
 ENTRYPOINT [ "/usr/bin/tini", "--" ]

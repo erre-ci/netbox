@@ -97,6 +97,8 @@ jobs:
           push: true
           sbom: true
           provenance: mode=max
+          build-args: |
+            RELEASE=${{ steps.meta.outputs.image_tag }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:candidate-${{ github.sha }}
           labels: |
