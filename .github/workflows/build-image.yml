@@ -1,0 +1,191 @@
+name: Build and push the NetBox image
+
+# Native ARM64 build for the MicroShift lab (Apple Silicon). The image is built
+# once and pushed under a candidate tag; it gets its real tag only after the
+# smoke test and the vulnerability scan pass on that same digest.
+# A release is a tag v<NetBox>-lab.<n>, published once: the lab pins the image
+# by that tag. Promotion to the clusters stays a GitOps commit: set the tag in
+# challenge/apps/netbox/values.yaml. A branch build is only for tests.
+on:
+  push:
+    branches:
+      - main
+      - 'fix/**'
+      - 'feat/**'
+    tags:
+      - 'v*-lab.*'
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'configuration/**'
+      - 'docs/**'
+      - 'mkdocs.yml'
+      - 'VERSION'
+      - 'docker/**'
+      - 'netbox/**'
+      - 'requirements*.txt'
+      - '.github/workflows/build-image.yml'
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: erre-ci/netbox
+  # Pinned scanner image; bump deliberately.
+  TRIVY_IMAGE: docker.io/aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+      # Keyless signing: cosign proves the image comes from this workflow
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Choose the image tag
+        id: meta
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          tag="$GITHUB_SHA"
+          if [ "$REF_TYPE" = tag ]; then
+            tag="$REF_NAME"
+          fi
+          echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$(yq -e '.version' netbox/release.yaml)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refuse to publish a release tag twice
+        if: github.ref_type == 'tag'
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+        run: |
+          if docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" >/dev/null 2>inspect.log; then
+            echo "::error::${IMAGE_TAG} is already published: push a new tag"
+            exit 1
+          fi
+          # Only "not found" lets the build go on: with any other answer the tag may exist.
+          grep -q "not found" inspect.log || { cat inspect.log; exit 1; }
+
+      - name: Build the image once and push it as a candidate, with SBOM and provenance
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:candidate-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.title=NetBox
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=Non-root NetBox image for OpenShift restricted-v2 (linux/arm64)
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the pushed image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          image="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          # Same settings the Dockerfile uses for collectstatic: Django loads
+          # the configuration and runs its system checks without a database.
+          docker run --rm --user 1001:0 \
+            -e DEBUG=true \
+            -e SECRET_KEY="dummyKeyWithMinimumLength-------------------------" \
+            --entrypoint /opt/netbox/venv/bin/python "$image" \
+            /opt/netbox/netbox/manage.py check
+          docker run --rm --entrypoint /opt/netbox/venv/bin/granian "$image" --version
+          # The JSON log configuration loads: python-json-logger is installed
+          docker run --rm --entrypoint /opt/netbox/venv/bin/python "$image" -c \
+            "import json, logging.config; logging.config.dictConfig(json.load(open('/opt/netbox/docker/granian-log.json')))"
+
+      - name: Scan the pushed image for vulnerabilities
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            "$TRIVY_IMAGE" image \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            --no-progress \
+            "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+
+      - name: Give the tested digest its tag
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+        run: |
+          docker buildx imagetools create \
+            --tag "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" \
+            "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+
+      - name: Publish the image reference for GitOps promotion
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          {
+            echo "### Image published"
+            echo ""
+            echo "\`${REGISTRY}/${IMAGE_NAME}@${DIGEST}\`"
+            echo ""
+            if [ "$REF_TYPE" = tag ]; then
+              echo "Promote it with a commit in challenge (apps/netbox/values.yaml), dev first:"
+              echo ""
+              echo '```yaml'
+              echo "netbox:"
+              echo "  image:"
+              echo "    tag: \"${IMAGE_TAG}\""
+              echo '```'
+            else
+              echo "A branch build, for tests: its tag is the commit. To release, push a tag \`v<NetBox>-lab.<n>\`."
+            fi
+            echo ""
+            echo "Verify the signature:"
+            echo ""
+            echo '```bash'
+            echo "cosign verify ${REGISTRY}/${IMAGE_NAME}@${DIGEST} \\"
+            echo "  --certificate-identity-regexp '^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/build-image.yml@' \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
