@@ -1,6 +1,7 @@
 name: Build and push the NetBox image
 
-# Native ARM64 build for the MicroShift lab (Apple Silicon). The image is built
+# Built on a native ARM64 runner for linux/arm64 and, through QEMU, linux/amd64:
+# MicroBox runs on both (aarch64 and x86_64 edge boxes). The image is built
 # once and pushed under a candidate tag; it gets its real tag only after the
 # smoke test and the vulnerability scan pass on that same digest.
 # A release is a tag v<NetBox>-lab.<n>, published once: the lab pins the image
@@ -65,6 +66,11 @@ jobs:
           echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$(yq -e '.version' netbox/release.yaml)" >> "$GITHUB_OUTPUT"
 
+      - name: Set up QEMU, for the linux/amd64 build
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: amd64
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -93,7 +99,7 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/arm64
+          platforms: linux/arm64,linux/amd64
           push: true
           sbom: true
           provenance: mode=max
@@ -106,7 +112,7 @@ jobs:
             org.opencontainers.image.version=${{ steps.meta.outputs.version }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=Non-root NetBox image for OpenShift restricted-v2 (linux/arm64)
+            org.opencontainers.image.description=Non-root NetBox image on Red Hat UBI 10 micro for OpenShift restricted-v2 and MicroShift (linux/arm64, linux/amd64)
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -115,31 +121,37 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           image="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
-          # Same settings the Dockerfile uses for collectstatic: Django loads
-          # the configuration and runs its system checks without a database.
-          docker run --rm --user 1001:0 \
-            -e DEBUG=true \
-            -e SECRET_KEY="dummyKeyWithMinimumLength-------------------------" \
-            --entrypoint /opt/netbox/venv/bin/python "$image" \
-            /opt/netbox/netbox/manage.py check
-          docker run --rm --entrypoint /opt/netbox/venv/bin/granian "$image" --version
-          # The JSON log configuration loads: python-json-logger is installed
-          docker run --rm --entrypoint /opt/netbox/venv/bin/python "$image" -c \
-            "import json, logging.config; logging.config.dictConfig(json.load(open('/opt/netbox/docker/granian-log.json')))"
+          for platform in linux/arm64 linux/amd64; do
+            echo "== $platform"
+            # Same settings the Dockerfile uses for collectstatic: Django loads
+            # the configuration and runs its system checks without a database.
+            docker run --rm --platform "$platform" --user 1001:0 \
+              -e DEBUG=true \
+              -e SECRET_KEY="dummyKeyWithMinimumLength-------------------------" \
+              --entrypoint /opt/netbox/venv/bin/python "$image" \
+              /opt/netbox/netbox/manage.py check
+            docker run --rm --platform "$platform" --entrypoint /opt/netbox/venv/bin/granian "$image" --version
+            # The JSON log configuration loads: python-json-logger is installed
+            docker run --rm --platform "$platform" --entrypoint /opt/netbox/venv/bin/python "$image" -c \
+              "import json, logging.config; logging.config.dictConfig(json.load(open('/opt/netbox/docker/granian-log.json')))"
+          done
 
       - name: Scan the pushed image for vulnerabilities
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            "$TRIVY_IMAGE" image \
-            --scanners vuln \
-            --severity HIGH,CRITICAL \
-            --ignore-unfixed \
-            --exit-code 1 \
-            --no-progress \
-            "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          for platform in linux/arm64 linux/amd64; do
+            docker run --rm \
+              -v /var/run/docker.sock:/var/run/docker.sock \
+              "$TRIVY_IMAGE" image \
+              --platform "$platform" \
+              --scanners vuln \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --exit-code 1 \
+              --no-progress \
+              "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          done
 
       - name: Give the tested digest its tag
         env:
