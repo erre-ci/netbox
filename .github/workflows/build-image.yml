@@ -146,17 +146,21 @@ jobs:
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
+          index="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
           for platform in linux/arm64 linux/amd64; do
-            docker run --rm \
-              -v /var/run/docker.sock:/var/run/docker.sock \
-              "$TRIVY_IMAGE" image \
-              --platform "$platform" \
+            echo "== $platform"
+            platform_digest=$(docker buildx imagetools inspect "$index" --format '{{json .Manifest}}' |
+              jq -r --arg arch "${platform#linux/}" \
+                '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+            # From the registry, so the scan reads this platform and not a local copy.
+            docker run --rm "$TRIVY_IMAGE" image \
+              --image-src remote \
               --scanners vuln \
               --severity HIGH,CRITICAL \
               --ignore-unfixed \
               --exit-code 1 \
               --no-progress \
-              "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+              "${REGISTRY}/${IMAGE_NAME}@${platform_digest}"
           done
 
       - name: Give the tested digest its tag
