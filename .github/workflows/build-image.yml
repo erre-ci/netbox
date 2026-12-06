@@ -1,7 +1,9 @@
 name: Build and push the NetBox image
 
-# Built on a native ARM64 runner for linux/arm64 and, through QEMU, linux/amd64:
-# MicroBox runs on both (aarch64 and x86_64 edge boxes). The image is built
+# Built for linux/arm64 and linux/amd64, each on a native runner, in parallel:
+# MicroBox runs on both (aarch64 and x86_64 edge boxes). Each platform is built,
+# smoke tested and scanned on its own runner; then one job joins them in a
+# multi-platform image, tags it and signs it. The image is built
 # once and pushed under a candidate tag; it gets its real tag only after the
 # smoke test and the vulnerability scan pass on that same digest.
 # A release is a tag v<NetBox>-lab.<n>, published once: the lab pins the image
@@ -39,14 +41,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-push:
-    runs-on: ubuntu-24.04-arm
-    permissions:
-      contents: read
-      packages: write
-      # Keyless signing: cosign proves the image comes from this workflow
-      id-token: write
-
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      image_tag: ${{ steps.meta.outputs.image_tag }}
+      version: ${{ steps.meta.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,21 +65,6 @@ jobs:
           echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$(yq -e '.version' netbox/release.yaml)" >> "$GITHUB_OUTPUT"
 
-      - name: Set up QEMU, for the linux/amd64 build
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: amd64
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Refuse to publish a release tag twice
         if: github.ref_type == 'tag'
         env:
@@ -93,84 +77,139 @@ jobs:
           # Only "not found" lets the build go on: with any other answer the tag may exist.
           grep -q "not found" inspect.log || { cat inspect.log; exit 1; }
 
-      - name: Build the image once and push it as a candidate, with SBOM and provenance
+  build:
+    needs: meta
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pushed by digest only: the tags go on the multi-platform image, after the tests.
+      - name: Build the image for linux/${{ matrix.arch }}, with SBOM and provenance
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/arm64,linux/amd64
-          push: true
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           sbom: true
           provenance: mode=max
           build-args: |
-            RELEASE=${{ steps.meta.outputs.image_tag }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:candidate-${{ github.sha }}
+            RELEASE=${{ needs.meta.outputs.image_tag }}
           labels: |
             org.opencontainers.image.title=NetBox
-            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+            org.opencontainers.image.version=${{ needs.meta.outputs.version }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.description=Non-root NetBox image on Red Hat UBI 10 micro for OpenShift restricted-v2 and MicroShift (linux/arm64, linux/amd64)
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
 
       - name: Smoke test the pushed image
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          index="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
-          for platform in linux/arm64 linux/amd64; do
-            echo "== $platform"
-            # The digest of this platform's manifest: Docker refuses to pull a second
-            # platform under the digest of the index it already pulled.
-            platform_digest=$(docker buildx imagetools inspect "$index" --format '{{json .Manifest}}' |
-              jq -r --arg arch "${platform#linux/}" \
-                '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
-            image="${REGISTRY}/${IMAGE_NAME}@${platform_digest}"
-            # Same settings the Dockerfile uses for collectstatic: Django loads
-            # the configuration and runs its system checks without a database.
-            docker run --rm --platform "$platform" --user 1001:0 \
-              -e DEBUG=true \
-              -e SECRET_KEY="dummyKeyWithMinimumLength-------------------------" \
-              --entrypoint /opt/netbox/venv/bin/python "$image" \
-              /opt/netbox/netbox/manage.py check
-            docker run --rm --platform "$platform" --entrypoint /opt/netbox/venv/bin/granian "$image" --version
-            # The JSON log configuration loads: python-json-logger is installed
-            docker run --rm --platform "$platform" --entrypoint /opt/netbox/venv/bin/python "$image" -c \
-              "import json, logging.config; logging.config.dictConfig(json.load(open('/opt/netbox/docker/granian-log.json')))"
-          done
+          image="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          # Same settings the Dockerfile uses for collectstatic: Django loads
+          # the configuration and runs its system checks without a database.
+          docker run --rm --user 1001:0 \
+            -e DEBUG=true \
+            -e SECRET_KEY="dummyKeyWithMinimumLength-------------------------" \
+            --entrypoint /opt/netbox/venv/bin/python "$image" \
+            /opt/netbox/netbox/manage.py check
+          docker run --rm --entrypoint /opt/netbox/venv/bin/granian "$image" --version
+          # The JSON log configuration loads: python-json-logger is installed
+          docker run --rm --entrypoint /opt/netbox/venv/bin/python "$image" -c \
+            "import json, logging.config; logging.config.dictConfig(json.load(open('/opt/netbox/docker/granian-log.json')))"
 
       - name: Scan the pushed image for vulnerabilities
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          index="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
-          for platform in linux/arm64 linux/amd64; do
-            echo "== $platform"
-            platform_digest=$(docker buildx imagetools inspect "$index" --format '{{json .Manifest}}' |
-              jq -r --arg arch "${platform#linux/}" \
-                '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
-            # From the registry, so the scan reads this platform and not a local copy.
-            docker run --rm "$TRIVY_IMAGE" image \
-              --image-src remote \
-              --scanners vuln \
-              --severity HIGH,CRITICAL \
-              --ignore-unfixed \
-              --exit-code 1 \
-              --no-progress \
-              "${REGISTRY}/${IMAGE_NAME}@${platform_digest}"
-          done
+          docker run --rm "$TRIVY_IMAGE" image \
+            --image-src remote \
+            --scanners vuln \
+            --severity HIGH,CRITICAL \
+            --ignore-unfixed \
+            --exit-code 1 \
+            --no-progress \
+            "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
 
-      - name: Give the tested digest its tag
+      - name: Keep the digest for the multi-platform image
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
-          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
+        run: mkdir -p digests && touch "digests/${DIGEST#sha256:}"
+
+      - name: Upload the digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      # Keyless signing: cosign proves the image comes from this workflow
+      id-token: write
+    steps:
+      - name: Download the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Both platforms passed their smoke test and scan: join them and tag the result.
+      - name: Join the platforms in one image and give it its tag
+        id: join
+        env:
+          IMAGE_TAG: ${{ needs.meta.outputs.image_tag }}
         run: |
-          docker buildx imagetools create \
-            --tag "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" \
-            "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          refs=()
+          for f in digests/*; do refs+=("${REGISTRY}/${IMAGE_NAME}@sha256:$(basename "$f")"); done
+          [ "${#refs[@]}" = 2 ] || { echo "::error::expected 2 platform digests, got ${#refs[@]}"; exit 1; }
+          docker buildx imagetools create --tag "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" "${refs[@]}"
+          digest=$(docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}@${digest}"
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -179,31 +218,18 @@ jobs:
 
       - name: Sign the image
         env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+          DIGEST: ${{ steps.join.outputs.digest }}
         run: cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
 
-      - name: Publish the image reference for GitOps promotion
+      - name: Publish the image reference
         env:
-          IMAGE_TAG: ${{ steps.meta.outputs.image_tag }}
-          DIGEST: ${{ steps.push.outputs.digest }}
-          REF_TYPE: ${{ github.ref_type }}
+          IMAGE_TAG: ${{ needs.meta.outputs.image_tag }}
+          DIGEST: ${{ steps.join.outputs.digest }}
         run: |
           {
-            echo "### Image published"
+            echo "### Image published (linux/arm64, linux/amd64)"
             echo ""
-            echo "\`${REGISTRY}/${IMAGE_NAME}@${DIGEST}\`"
-            echo ""
-            if [ "$REF_TYPE" = tag ]; then
-              echo "Promote it with a commit in challenge (apps/netbox/values.yaml), dev first:"
-              echo ""
-              echo '```yaml'
-              echo "netbox:"
-              echo "  image:"
-              echo "    tag: \"${IMAGE_TAG}\""
-              echo '```'
-            else
-              echo "A branch build, for tests: its tag is the commit. To release, push a tag \`v<NetBox>-lab.<n>\`."
-            fi
+            echo "\`${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}@${DIGEST}\`"
             echo ""
             echo "Verify the signature:"
             echo ""
