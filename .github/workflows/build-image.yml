@@ -148,9 +148,13 @@ jobs:
       - name: Scan the pushed image for vulnerabilities
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
         run: |
+          # The digest is an index (the image plus its SBOM and provenance): name the platform.
           docker run --rm "$TRIVY_IMAGE" image \
             --image-src remote \
+            --platform "linux/${ARCH}" \
+            --skip-version-check \
             --scanners vuln \
             --severity HIGH,CRITICAL \
             --ignore-unfixed \
