@@ -120,9 +120,15 @@ jobs:
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          image="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          index="${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
           for platform in linux/arm64 linux/amd64; do
             echo "== $platform"
+            # The digest of this platform's manifest: Docker refuses to pull a second
+            # platform under the digest of the index it already pulled.
+            platform_digest=$(docker buildx imagetools inspect "$index" --format '{{json .Manifest}}' |
+              jq -r --arg arch "${platform#linux/}" \
+                '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest')
+            image="${REGISTRY}/${IMAGE_NAME}@${platform_digest}"
             # Same settings the Dockerfile uses for collectstatic: Django loads
             # the configuration and runs its system checks without a database.
             docker run --rm --platform "$platform" --user 1001:0 \
